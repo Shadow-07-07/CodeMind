@@ -94,4 +94,4 @@ The test checks the frontend assets, proxy, authorization, validation, indexing,
 
 [API reference](docs/api.md) · [Architecture](docs/architecture.md) · [Deployment](docs/deployment.md) · [MIT license](LICENSE)
 
-Built by [Puneeth Raj](https://github.com/pun33th45).
+Built by [Sayana Chandra Sai Krishna](https://github.com/Shadow-07-07/).
