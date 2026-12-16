@@ -11,6 +11,7 @@ node_modules/
 dist/
 build/
 backend/storage/
+.personal-key
 frontend/.env.local
 .pytest_cache/
 .ruff_cache/

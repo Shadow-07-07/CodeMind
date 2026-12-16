@@ -1,3 +1,5 @@
+import os
+import secrets
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -6,6 +8,22 @@ from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parents[1]
+RENDER_HOST = "codemind-backend-c581.onrender.com"
+VERCEL_ORIGIN = "https://code-mind-eosin.vercel.app"
+
+
+def _storage_key(directory: Path) -> SecretStr:
+    """Bootstrap a private key on the single-worker Render service only."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / ".personal-key"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return SecretStr(path.read_text(encoding="ascii").strip())
+    value = secrets.token_hex(32)
+    with os.fdopen(fd, "w", encoding="ascii") as handle:
+        handle.write(value)
+    return SecretStr(value)
 
 
 class Settings(BaseSettings):
@@ -17,6 +35,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "CodeMind"
+    render_external_hostname: str = ""
     app_env: Literal["development", "production"] = "development"
     workspace_token: SecretStr = SecretStr("")
     access_mode: Literal["shared", "invites", "self_service"] = "shared"
@@ -54,6 +73,15 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def check_settings(self):
+        hosted = self.render_external_hostname == RENDER_HOST
+        if hosted:
+            self.app_env = "production"
+            if "cors_origins" not in self.model_fields_set:
+                self.cors_origins = VERCEL_ORIGIN
+            if "access_mode" not in self.model_fields_set:
+                self.access_mode = "self_service"
+            if self.access_mode == "self_service" and not self.key_encryption_secret:
+                self.key_encryption_secret = _storage_key(self.vector_store_path)
         if self.chunk_overlap >= self.chunk_size:
             raise ValueError("CHUNK_OVERLAP must be smaller than CHUNK_SIZE.")
         token = self.workspace_token.get_secret_value()
@@ -67,7 +95,11 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Set KEY_ENCRYPTION_SECRET to a separate random 32-byte lowercase hex value."
                 )
-        if token or self.app_env == "production" or self.access_mode != "shared":
+        # The hosted self-service API can operate without an owner login.
+        owner_optional = (hosted and self.access_mode == "self_service") or (
+            self.app_env == "development" and self.access_mode == "shared"
+        )
+        if token or not owner_optional:
             if (
                 len(token) < 32
                 or not token.isascii()

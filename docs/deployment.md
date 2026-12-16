@@ -39,6 +39,18 @@ Use `docker compose down` to stop the stack while retaining data. Avoid the volu
 
 ## Other hosting arrangements
 
+### CodeMind on Vercel and Render
+
+The production Vite project uses `VITE_API_URL=https://codemind-backend-c581.onrender.com`. On that specific Render hostname the API defaults to production, self-service signup and the allowed browser origin `https://code-mind-eosin.vercel.app`. An explicit `CORS_ORIGINS` replaces this default. Include the exact HTTPS frontend origin in that list. Set `ACCESS_MODE=self_service` to enable personal accounts when overriding the default. Other hosts still require explicit configuration.
+
+Set a private `WORKSPACE_TOKEN` in Render to enable owner login. The hosted self-service fallback disables owner access when this is missing. Set a separate `KEY_ENCRYPTION_SECRET` before onboarding users. If absent, this service generates a private `.personal-key` in the SQLite directory. Preserve its value when moving it to a managed secret or existing keys will need to be re-entered. Keep this file out of database exports.
+
+Set `VECTOR_STORE_PATH` to a [persistent disk](https://render.com/docs/disks) mount to retain accounts, indexes and any generated key across restarts and deploys. Render's default filesystem is ephemeral. Keep secrets out of Vercel's browser variables.
+
+Verify a request to `/workspace` with the frontend Origin returns 401, the matching `Access-Control-Allow-Origin` and `X-Access-Mode: self_service`. The browser should then display sign-in. A sleeping API may take a minute to respond.
+
+### Standalone process
+
 For a single process, run `npm ci && npm run build` inside `frontend`. Keep the built directory adjacent to `backend`. Set `APP_ENV=production`, install the backend requirements and start `python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log` from `backend` behind a local gateway.
 
 For a separate static host, set `VITE_API_URL` to the trusted HTTPS API origin **before building**. This value controls where the browser sends both the workspace token and files. Set `CORS_ORIGINS` on the API to the exact frontend origin. Allow the API in your static host's CSP connect policy. The included Compose Nginx policy assumes same-origin traffic.

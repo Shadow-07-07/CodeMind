@@ -44,7 +44,7 @@ export default function SignIn({ invites, selfService, googleClient, invitation,
               onInvalid={() => setError("Enter a workspace token.")} className={field} />
           </label>
           <p className="mt-2 text-xs text-slate-400">
-            {selfService ? "Enter a personal workspace token or the deployment owner token." : invites ? "Only the deployment owner should use this token." : "Use the shared token provided by your operator."} Never enter a Gemini key here.
+            {selfService ? "Enter your personal workspace token or a configured owner token." : invites ? "Only the deployment owner should use this token." : "Use the shared token provided by your operator."} Never enter a Gemini key here.
           </p>
         </>
       ) : (

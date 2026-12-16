@@ -162,7 +162,11 @@ export default function App() {
               <p role="alert">{error}</p>
               <button className="mt-4 inline-flex gap-2 text-brand-300" onClick={() => refresh()}><RefreshCw size={16}/> Retry connection</button>
             </div>
-          ) : <Loader2 role="status" aria-label="Connecting" className="animate-spin text-brand-300" />}
+          ) : <div role="status" className="text-center text-sm text-slate-300">
+            <Loader2 className="mx-auto mb-3 animate-spin text-brand-300" />
+            Connecting to CodeMind…
+            <p className="mt-2 text-xs text-slate-400">The first connection after inactivity can take a minute.</p>
+          </div>}
         </main>
       ) : (
         <div className="relative flex min-h-0 flex-1">

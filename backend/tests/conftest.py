@@ -7,6 +7,7 @@ from app.config import get_settings
 @pytest.fixture(autouse=True)
 def isolated_workspace(tmp_path, monkeypatch):
     settings = get_settings()
+    monkeypatch.setattr(settings, "app_env", "development")
     monkeypatch.setattr(settings, "vector_store_path", tmp_path)
     monkeypatch.setattr(settings, "workspace_token", SecretStr(""))
     monkeypatch.setattr(settings, "access_mode", "shared")

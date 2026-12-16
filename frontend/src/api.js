@@ -75,7 +75,8 @@ export async function askQuestion(question, history, signal, revision) {
 }
 
 export async function workspace(signal) {
-  const { data } = await api.get("/workspace", { signal, timeout: 10000 });
+  // A sleeping API can take over a minute to answer the first request.
+  const { data } = await api.get("/workspace", { signal, timeout: 90000 });
   if (!Number.isInteger(data?.chunks)) throw new Error("Unexpected response");
   return data;
 }

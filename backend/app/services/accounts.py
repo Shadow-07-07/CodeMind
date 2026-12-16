@@ -71,7 +71,13 @@ def _password(password: str, salt: bytes) -> bytes:
 def identify(bearer: str) -> Identity | None:
     settings = get_settings()
     token = settings.workspace_token.get_secret_value()
-    if not token or secrets.compare_digest(bearer.encode(), token.encode()):
+    if (
+        not token
+        and settings.access_mode == "shared"
+        and settings.app_env == "development"
+    ):
+        return OWNER
+    if token and secrets.compare_digest(bearer.encode(), token.encode()):
         return OWNER
     if settings.access_mode == "shared":
         return None

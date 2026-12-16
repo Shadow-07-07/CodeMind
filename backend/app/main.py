@@ -72,7 +72,8 @@ def health_check():
         else "degraded",
         "service": settings.app_name,
         "llm_configured": configured,
-        "auth_required": bool(settings.workspace_token),
+        "auth_required": settings.access_mode != "shared"
+        or bool(settings.workspace_token),
     }
 
 
