@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.utils.errors import ServiceError
 
 
 client = TestClient(app)
@@ -31,7 +32,9 @@ def test_query_returns_answer_and_sources(monkeypatch):
 
 def test_query_returns_400_when_index_is_missing(monkeypatch):
     def fake_answer_question(question: str, k: int | None = None):
-        raise RuntimeError("No indexed documents found. Upload files before querying.")
+        raise ServiceError(
+            400, "No indexed documents found. Upload files before querying."
+        )
 
     monkeypatch.setattr("app.routes.query.answer_question", fake_answer_question)
 
@@ -44,7 +47,9 @@ def test_query_returns_400_when_index_is_missing(monkeypatch):
 def test_query_passes_history(monkeypatch):
     recorded = {}
 
-    def fake_answer_question(question: str, k: int | None = None, history: list[dict] | None = None):
+    def fake_answer_question(
+        question: str, k: int | None = None, history: list[dict] | None = None
+    ):
         recorded["history"] = history
         return {"answer": "Answered with context", "sources": []}
 

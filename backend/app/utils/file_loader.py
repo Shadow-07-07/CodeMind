@@ -1,154 +1,160 @@
 import zipfile
+import zlib
 from io import BytesIO
-from pathlib import Path
+from pathlib import PurePosixPath, PureWindowsPath
 
+import pypdf
 from fastapi import UploadFile
 from langchain_core.documents import Document
-import pypdf
 
 from app.config import get_settings
+from app.utils.errors import InvalidUpload, ServiceError
 
-
-ALLOWED_EXTENSIONS = {".py", ".js", ".jsx", ".ts", ".tsx", ".txt", ".md", ".json", ".yaml", ".yml", ".css", ".html", ".pdf"}
-IGNORED_PARTS = {"node_modules", ".git", "__pycache__", "dist", "build", ".venv", "venv", ".idea", ".vscode"}
-MAX_UNCOMPRESSED_ZIP_MB = 150
-
-
-def is_allowed_file(path: Path) -> bool:
-    return path.suffix.lower() in ALLOWED_EXTENSIONS
-
-
-def is_ignored(path: Path) -> bool:
-    return any(part in IGNORED_PARTS for part in path.parts)
-
-
-def decode_text(data: bytes) -> str:
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        return data.decode("latin-1", errors="ignore")
+ALLOWED_EXTENSIONS = {
+    ".py",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".txt",
+    ".md",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".css",
+    ".html",
+    ".pdf",
+}
+IGNORED_PARTS = {
+    "node_modules",
+    ".git",
+    "__pycache__",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    ".idea",
+    ".vscode",
+}
+MAX_UNCOMPRESSED_BYTES = 150 * 1024 * 1024
+MAX_ENTRIES = 10000
+MAX_PAGES = 500
 
 
 def extract_pdf_text(data: bytes) -> str:
     try:
         reader = pypdf.PdfReader(BytesIO(data))
-        pages_text = []
+        if reader.is_encrypted:
+            raise InvalidUpload("Encrypted PDFs are unsupported.")
+        if len(reader.pages) > MAX_PAGES:
+            raise ServiceError(413, "PDF exceeds the 500 page limit.")
+        pages = []
+        total = 0
         for index, page in enumerate(reader.pages, start=1):
-            page_content = page.extract_text() or ""
-            if page_content.strip():
-                pages_text.append(f"--- Page {index} ---\n{page_content}")
-        return "\n\n".join(pages_text)
+            content = page.extract_text() or ""
+            total += len(content)
+            if total > get_settings().max_upload_chunks * get_settings().chunk_size:
+                raise ServiceError(413, "Too much PDF text. Upload a smaller document.")
+            if content.strip():
+                pages.append(f"--- Page {index} ---\n{content}")
+        return "\n\n".join(pages)
+    except ServiceError:
+        raise
     except Exception:
-        return ""
+        raise InvalidUpload(
+            "Could not read PDF. Check that the file is valid."
+        ) from None
 
 
-def build_document(source: str, suffix: str, text: str) -> Document | None:
-    if not text.strip():
-        return None
+def _path(name: str) -> PurePosixPath:
+    path = PurePosixPath(name.replace("\\", "/"))
+    if (
+        PureWindowsPath(name).anchor
+        or path.is_absolute()
+        or ".." in path.parts
+        or len(name) > 512
+        or any(ord(c) < 32 for c in name)
+    ):
+        raise InvalidUpload("Unsafe file path detected.")
+    return path
 
-    return Document(page_content=text, metadata={"source": source, "file_type": suffix})
 
-
-def validate_upload_size(data: bytes) -> None:
-    settings = get_settings()
-    max_bytes = settings.max_upload_size_mb * 1024 * 1024
-    if len(data) > max_bytes:
-        raise ValueError(f"Upload exceeds {settings.max_upload_size_mb}MB limit.")
-
-
-async def load_documents_from_upload(file: UploadFile) -> list[Document]:
-    filename = file.filename or "upload"
-    suffix = Path(filename).suffix.lower()
-    data = await file.read()
-
-    validate_upload_size(data)
-
-    if suffix == ".zip":
-        return load_documents_from_zip_bytes(data)
-
-    path = Path(filename)
-    if not is_allowed_file(path):
-        raise ValueError("Unsupported file type.")
-
+def _read_document(path, data):
+    suffix = path.suffix.lower()
     if suffix == ".pdf":
         text = extract_pdf_text(data)
+    elif b"\x00" in data:
+        return None
     else:
-        text = decode_text(data)
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("latin-1")
+    if text.strip():
+        return Document(
+            page_content=text, metadata={"source": str(path), "file_type": suffix}
+        )
 
-    document = build_document(path.name, suffix, text)
+
+def load_documents_from_upload(file: UploadFile) -> list[Document]:
+    settings = get_settings()
+    path = _path(file.filename or "")
+    suffix = path.suffix.lower()
+    if suffix != ".zip" and suffix not in ALLOWED_EXTENSIONS:
+        raise InvalidUpload("Unsupported file type.")
+    limit = settings.max_upload_size_mb * 1024 * 1024
+    data = file.file.read(limit + 1)
+    if len(data) > limit:
+        raise ServiceError(
+            413, f"Upload exceeds {settings.max_upload_size_mb} MB limit."
+        )
+    if suffix == ".zip":
+        return load_documents_from_zip_bytes(data)
+    document = _read_document(PurePosixPath(path.name), data)
     return [document] if document else []
 
 
 def load_documents_from_zip_bytes(data: bytes) -> list[Document]:
-    documents: list[Document] = []
-    max_uncompressed_bytes = MAX_UNCOMPRESSED_ZIP_MB * 1024 * 1024
-    total_uncompressed = 0
-
-    with zipfile.ZipFile(BytesIO(data)) as archive:
-        for member in archive.infolist():
-            total_uncompressed += member.file_size
-            if total_uncompressed > max_uncompressed_bytes:
-                raise ValueError(f"ZIP uncompressed content exceeds {MAX_UNCOMPRESSED_ZIP_MB}MB safety limit.")
-
-        for member in archive.infolist():
-            if member.is_dir():
-                continue
-
-            member_path = Path(member.filename)
-            validate_zip_member(member_path)
-            if is_ignored(member_path) or not is_allowed_file(member_path):
-                continue
-
-            suffix = member_path.suffix.lower()
-            with archive.open(member) as handle:
-                raw_bytes = handle.read()
-                if suffix == ".pdf":
-                    text = extract_pdf_text(raw_bytes)
-                else:
-                    text = decode_text(raw_bytes)
-
-            document = build_document(member.filename, suffix, text)
-            if document:
-                documents.append(document)
-
-    return documents
-
-
-def validate_zip_member(member_path: Path) -> None:
-    # Reject path traversal before reading zip content into memory.
-    if member_path.is_absolute() or ".." in member_path.parts:
-        raise ValueError("Unsafe zip path detected.")
-
-
-def load_documents(path: Path) -> list[Document]:
-    root = path
-    files = [root] if root.is_file() else [item for item in root.rglob("*") if item.is_file()]
-    documents: list[Document] = []
-
-    for file_path in files:
-        if is_ignored(file_path) or not is_allowed_file(file_path):
-            continue
-        suffix = file_path.suffix.lower()
-        if suffix == ".pdf":
-            try:
-                text = extract_pdf_text(file_path.read_bytes())
-            except OSError:
-                continue
-        else:
-            try:
-                text = file_path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                text = file_path.read_text(encoding="latin-1")
-            except OSError:
-                continue
-
-        if text.strip():
-            document = build_document(
-                str(file_path.relative_to(root.parent if root.is_file() else root)),
-                suffix,
-                text,
-            )
-            if document:
-                documents.append(document)
-
+    settings = get_settings()
+    budget = settings.max_upload_chunks * settings.chunk_size
+    documents = []
+    seen = set()
+    try:
+        with zipfile.ZipFile(BytesIO(data)) as archive:
+            entries = archive.infolist()
+            if (
+                len(entries) > MAX_ENTRIES
+                or sum(m.file_size for m in entries) > MAX_UNCOMPRESSED_BYTES
+            ):
+                raise ServiceError(
+                    413, "Archive exceeds entry or expanded size limits."
+                )
+            for member in entries:
+                path = _path(member.filename)
+                if member.is_dir() or any(
+                    part.lower() in IGNORED_PARTS for part in path.parts
+                ):
+                    continue
+                if path.suffix.lower() not in ALLOWED_EXTENSIONS:
+                    continue
+                if path in seen or member.flag_bits & 1:
+                    raise InvalidUpload("Duplicate or encrypted ZIP entry.")
+                seen.add(path)
+                document = _read_document(path, archive.read(member))
+                if document:
+                    budget -= len(document.page_content)
+                    if budget < 0 or len(documents) >= settings.max_upload_chunks:
+                        raise ServiceError(
+                            413, "Too much content. Upload a smaller archive."
+                        )
+                    documents.append(document)
+    except (
+        zipfile.BadZipFile,
+        NotImplementedError,
+        EOFError,
+        UnicodeError,
+        zlib.error,
+        OSError,
+    ):
+        raise InvalidUpload("Invalid or unsupported ZIP archive.") from None
     return documents

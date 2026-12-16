@@ -1,121 +1,43 @@
-import { FileArchive, RotateCcw, UploadCloud } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { resetIndex, uploadFile } from "../api";
+import { Loader2, UploadCloud } from "lucide-react";
+import { useRef, useState } from "react";
 
-const ACCEPTED_EXTENSIONS = ".zip,.py,.js,.jsx,.ts,.tsx,.txt,.md,.json,.yaml,.yml,.css,.html,.pdf";
+const extensions = ".zip,.py,.js,.jsx,.ts,.tsx,.txt,.md,.json,.yaml,.yml,.css,.html,.pdf";
 
-export default function Upload({ onIndexed, isReady = false }) {
-  const inputRef = useRef(null);
-  const [fileName, setFileName] = useState("");
-  const [status, setStatus] = useState("idle");
-  const [message, setMessage] = useState("");
-  const [resetBeforeUpload, setResetBeforeUpload] = useState(false);
+export default function Upload({ summary, busy, changeIndex, setError }) {
+  const input = useRef(null);
+  const [replace, setReplace] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const disabled = !!busy || !summary.configured;
 
-  useEffect(() => {
-    if (isReady && status === "idle") {
-      setStatus("success");
-      setMessage("Project index loaded and ready for questions.");
-    }
-  }, [isReady, status]);
-
-  async function handleUpload(event) {
-    const file = event.target.files?.[0];
-    if (!file) return;
-
-    setFileName(file.name);
-    setStatus("loading");
-    setMessage("Indexing your upload...");
-
-    try {
-      const result = await uploadFile(file, resetBeforeUpload);
-      setStatus("success");
-      setMessage(`${result.documents} files indexed into ${result.chunks} chunks.`);
-      onIndexed?.(result);
-    } catch (error) {
-      setStatus("error");
-      setMessage(error.response?.data?.detail || "Upload failed.");
-    } finally {
-      event.target.value = "";
-    }
+  function select(files) {
+    if (!files.length || disabled) return;
+    if (files.length > 1) return setError("Upload one file or bundle multiple files in a ZIP.");
+    const file = files[0];
+    const suffix = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
+    if (!extensions.split(",").includes(suffix)) return setError("Unsupported file type. Choose a source file, PDF or ZIP.");
+    if (file.size > summary.max_upload_size_mb * 1024 * 1024) return setError("File exceeds the upload limit.");
+    changeIndex(file, summary.chunks > 0 && (replace || !summary.compatible));
+    setReplace(false);
   }
-
-  async function handleClearIndex() {
-    if (!window.confirm("Are you sure you want to clear the vector index?")) return;
-    setStatus("loading");
-    setMessage("Clearing index...");
-    try {
-      await resetIndex();
-      setStatus("idle");
-      setFileName("");
-      setMessage("Vector index cleared. Ready for a new codebase.");
-      onIndexed?.(null);
-    } catch (error) {
-      setStatus("error");
-      setMessage(error.response?.data?.detail || "Failed to clear index.");
-    }
-  }
-
-  const statusColor = {
-    idle: "text-slate-400",
-    loading: "text-amber-300",
-    success: "text-emerald-300",
-    error: "text-rose-300",
-  }[status];
 
   return (
-    <section className="border-b border-line bg-panel/70">
-      <div className="mx-auto flex max-w-6xl flex-col gap-4 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-md border border-line bg-ink">
-            <FileArchive className="h-5 w-5 text-accent" aria-hidden="true" />
-          </div>
-          <div>
-            <h1 className="text-lg font-semibold text-white">CodeMind</h1>
-            <p className={`text-sm ${statusColor}`}>{message || "Upload a zip or source document to start."}</p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3">
-          <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={resetBeforeUpload}
-              onChange={(e) => setResetBeforeUpload(e.target.checked)}
-              className="rounded border-line bg-ink text-accent focus:ring-0"
-            />
-            Replace index on upload
-          </label>
-
-          <input
-            ref={inputRef}
-            type="file"
-            className="hidden"
-            accept={ACCEPTED_EXTENSIONS}
-            onChange={handleUpload}
-          />
-
-          <button
-            type="button"
-            onClick={handleClearIndex}
-            disabled={status === "loading"}
-            title="Clear vector store index"
-            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-line px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-white/5 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-            Clear Index
-          </button>
-
-          <button
-            type="button"
-            onClick={() => inputRef.current?.click()}
-            disabled={status === "loading"}
-            className="inline-flex items-center justify-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            <UploadCloud className="h-4 w-4" aria-hidden="true" />
-            {status === "loading" ? "Indexing..." : fileName ? "Upload Another" : "Upload Codebase"}
-          </button>
-        </div>
-      </div>
-    </section>
+    <>
+      <input ref={input} type="file" hidden accept={extensions} disabled={disabled}
+        onChange={event => { select(event.target.files); event.target.value = ""; }} />
+      <button disabled={disabled} onClick={() => input.current.click()}
+        onDragOver={event => { event.preventDefault(); setDragging(true); }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={event => { event.preventDefault(); setDragging(false); select(event.dataTransfer.files); }}
+        className={`flex w-full flex-col items-center rounded-xl border border-dashed py-6 text-center transition hover:border-brand-400 hover:bg-brand-500/10 ${dragging ? "border-brand-400 bg-brand-500/10" : "border-slate-600 bg-ink/40"}`}>
+        {busy === "upload" ? <Loader2 className="animate-spin text-brand-300"/> : <UploadCloud className="text-brand-300" />}
+        <span className="mt-3 text-sm font-medium">{busy === "upload" ? "Indexing files…" : "Drop a file or browse"}</span>
+        <span className="mt-1 text-xs text-slate-400">ZIP, source, PDF or text · {summary.max_upload_size_mb} MB</span>
+      </button>
+      {summary.chunks > 0 && <label className="mt-3 flex items-center gap-2 text-xs text-slate-300">
+        <input type="checkbox" disabled={disabled || !summary.compatible} checked={replace || !summary.compatible}
+          onChange={event => setReplace(event.target.checked)} className="accent-indigo-500" />
+        Replace index on upload
+      </label>}
+    </>
   );
 }

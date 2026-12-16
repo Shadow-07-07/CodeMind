@@ -1,0 +1,64 @@
+// Only target a disposable local instance. The account lasts until the instance is removed.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { chromium } from "playwright-core";
+
+const baseURL = process.env.CODEMIND_E2E_COMPOSE === "1" ? "http://127.0.0.1:5173" : "http://127.0.0.1:5184";
+const browser = await chromium.launch({ channel: "chrome", headless: true });
+try {
+  const page = await browser.newPage({ baseURL, viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const button = name => page.getByRole("button", { name, exact: true });
+  const field = name => page.getByLabel(name, { exact: true });
+  const click = name => button(name).click();
+  const user = "demo-" + randomBytes(6).toString("hex");
+  const password = randomBytes(24).toString("hex");
+  await page.goto("/");
+  await click("Create workspace");
+  await field("Workspace name").fill("Browser test");
+  await field("Username").fill(user);
+  await field("Password").fill(password);
+  await field("Confirm password").fill(password);
+  await click("Create workspace");
+  const token = field("New workspace token");
+  const first = await token.inputValue();
+  assert.ok(first.startsWith("cm_"));
+  assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth));
+  await field("Personal Gemini API key").fill("dummy-browser-test-key-123456");
+  await click("Save key");
+  await button("Remove key").waitFor();
+  await field("Workspace name").fill("Updated");
+  await click("Rename");
+  await page.getByText("Name saved.").waitFor();
+  page.once("dialog", dialog => dialog.accept());
+  await click("Regenerate");
+  await page.getByText(/Token regenerated/).waitFor();
+  const second = await token.inputValue();
+  assert.ok(first !== second);
+  await click("Open workspace");
+  await click("Lock workspace");
+  await click("Use a workspace or owner token");
+  await field("Workspace token").fill(first);
+  await click("Unlock");
+  await page.getByRole("alert").waitFor();
+  await field("Workspace token").fill(second);
+  await click("Unlock");
+  await button("Lock workspace").waitFor();
+  assert.equal(await button("Workspace settings").count(), 0);
+  await click("Lock workspace");
+  await field("Username").fill(user);
+  await field("Password").fill(password);
+  await click("Sign in");
+  await click("Workspace settings");
+  assert.equal(await field("Workspace name").inputValue(), "Updated");
+  assert.equal(await token.count(), 0);
+  page.once("dialog", dialog => dialog.accept());
+  await click("Remove key");
+  await button("Set up later").waitFor();
+  assert.deepEqual(errors, []);
+  console.log("Browser registration, private settings, key changes, token rotation and sign-in passed.");
+} finally {
+  await browser.close();
+}

@@ -1,133 +1,114 @@
-# CodeMind API
+# CodeMind HTTP API
 
-Base URL for local development:
+Local API requests use `http://127.0.0.1:8000`. In Compose, use the frontend origin. Send `Authorization: Bearer <owner-token-member-session-or-personal-token>` on protected requests when authentication is enabled. Personal Gemini keys are submitted over HTTPS through account settings and never returned by the API.
 
-```text
-http://localhost:8000
-```
+| Method and route | Access | Purpose |
+| --- | --- | --- |
+| GET /health | Public | Liveness, service name, configuration and authentication flags |
+| GET /ready | Public | Checks storage. Outside self-service mode also checks the server key and embedding configuration |
+| GET /workspace | Protected | Current revision, totals, engine, model and upload limit |
+| POST /upload | Protected | Index one multipart file |
+| POST /upload/reset | Protected | Clear all active documents |
+| POST /query | Protected | Retrieve excerpts and generate an answer |
 
-## Health Check
+Health checks make no billable provider calls. They cannot validate key permissions, model availability or provider quotas.
 
-```http
-GET /health
-```
+## Self-service access
 
-Returns runtime status, environment validation details, and vector store readiness.
+With `ACCESS_MODE=self_service`, uncredentialed `GET /workspace` returns 401 with `X-Access-Mode: self_service` and optionally `X-Google-Client-ID`. Send JSON for all calls below.
 
-Example response:
+| POST route | Credentials and result |
+| --- | --- |
+| /auth/register | Public. Send `username`, `password` (15–128 characters), `workspace_name` (1–64 characters). Returns a 12-hour account session in `token`, `expires_in` in seconds and a one-time display value in `workspace_token`. |
+| /auth/google | Public when configured. Send the Google ID token in `credential` and the random `nonce` used by Google Identity Services. First use creates the account. Subsequent sign-ins return only a session and lifetime. |
+| /auth/personal/name | Account session required. Send `workspace_name` to rename the private workspace. |
+| /auth/personal/key | Account session required. Send `key` with a Gemini API key or JSON null to remove it. Returns `configured`. |
+| /auth/personal/token | Account session required. Returns a new `workspace_token` and invalidates its predecessor. |
 
-```json
-{
-  "status": "ok",
-  "service": "CodeMind",
-  "llm_configured": true,
-  "has_indexed_documents": true,
-  "runtime_issues": []
-}
-```
+Use the personal token as a bearer credential for workspace, upload, reset and query. It survives logout. The summary includes `personal`, `workspace_name` and `can_manage` for self-service accounts. A missing Gemini key blocks upload and query with HTTP 403. Tokens do not grant access to management routes.
 
-If the Gemini key is missing, `status` becomes `degraded` and `runtime_issues` explains the missing setting.
+## Invitations and account sessions
 
-## Upload
+Invitation routes also work in self-service mode. When `ACCESS_MODE=invites`, a 401 on `GET /workspace` includes `X-Access-Mode: invites`. Successful summaries include `username` and the boolean `owner`. The API selects the index using only the authenticated identity. Send JSON for authentication POSTs.
 
-```http
-POST /upload?reset=false
-Content-Type: multipart/form-data
-```
+| Route | Access and behavior |
+| --- | --- |
+| POST /auth/invite | Owner sends `username` (3–32 ASCII letters, digits, underscores or hyphens starting with a letter or digit). Returns lowercase username, one-time code and expiry in Unix seconds. |
+| GET /auth/members | Owner receives member IDs, usernames and pending invitation expirations. Active accounts have a null expiry. |
+| POST /auth/revoke | Owner sends `id` to cancel a pending invite or revoke the account and its sessions. |
+| POST /auth/accept | Recipient supplies `username`, `code` and `password` (15–128 characters) within 24 hours. Returns `token` and `expires_in` in seconds. |
+| POST /auth/login | Member supplies `username` and `password`. Returns a new 12-hour session token and `expires_in`. |
+| POST /auth/logout | Invalidates the current member session. The owner token is rotated via server configuration. |
 
-Query parameters:
-- `reset` (boolean, optional, default: `false`): When `true`, resets any previously indexed files before indexing the new upload.
-
-Form field:
-
-| Field | Type | Required | Description |
-| --- | --- | --- | --- |
-| `file` | File | Yes | Zip archive or supported source/document file |
-
-Supported extensions include `.zip`, `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.txt`, `.md`, `.json`, `.yaml`, `.yml`, `.css`, `.pdf`, and `.html`.
-
-Example response:
+## Workspace
 
 ```json
 {
-  "message": "Upload indexed successfully.",
-  "filename": "repo.zip",
   "documents": 12,
   "chunks": 48,
-  "reset": false
+  "revision": "5ff45658d4db4f09bb676dffda482125",
+  "engine": "FAISS",
+  "compatible": true,
+  "chat_model": "gemini-3.8-flash",
+  "max_upload_size_mb": 50,
+  "configured": true
 }
 ```
 
-Common errors:
+Pass the returned revision in the optional `X-Workspace-Revision` header on each POST. Send `empty` for a null revision. The UI always sends this header. A stale revision yields 409. Refresh before resubmitting, especially for destructive operations. Omitting the header targets whatever workspace is current.
 
-| Status | Reason |
-| --- | --- |
-| `400` | Unsupported file type, unsafe zip path, file too large, or no readable supported files |
-| `500` | Embedding provider or vector store failure |
+## Upload and reset
 
-## Reset Index
+Send multipart form field `file` to `POST /upload?reset=false`. Set `reset=true` to replace the collection after embedding succeeds. Example for a POSIX shell with the token in an environment variable.
 
-```http
-POST /upload/reset
+```sh
+curl -fsS -H "Authorization: Bearer $WORKSPACE_TOKEN" \
+  -F file=@README.md http://127.0.0.1:5173/upload
 ```
 
-Clears the on-disk FAISS vector index and memory cache, allowing developers to switch repositories without cross-project contamination.
+The response includes `filename`, `message`, `reset`, counts `documents` and `chunks` for this upload, plus `workspace` with current totals. Adding the same file again appends another copy. After an ambiguous timeout, inspect the revision before retrying.
 
-Example response:
-
-```json
-{
-  "message": "Vector store index reset successfully.",
-  "cleared": true
-}
-```
+`POST /upload/reset` takes no body. It returns `message` and a boolean `cleared` indicating whether records were removed.
 
 ## Query
 
-```http
-POST /query
-Content-Type: application/json
-```
-
-Request body:
+Send JSON to `POST /query`.
 
 ```json
 {
-  "question": "Where are the routes defined?",
+  "question": "Which middleware runs first?",
   "k": 5,
   "history": [
-    { "role": "user", "content": "Explain this project" },
-    { "role": "assistant", "content": "This is a FastAPI backend..." }
+    {"role": "user", "content": "Where is the API defined?"},
+    {"role": "assistant", "content": "In backend/app/main.py."}
   ]
 }
 ```
 
-Fields:
-
-| Field | Type | Required | Description |
-| --- | --- | --- | --- |
-| `question` | string | Yes | Developer question to answer from indexed context |
-| `k` | integer | No | Number of chunks to retrieve, between 1 and 10 (default: 5) |
-| `history` | array | No | Optional recent conversation turns `[{ role, content }]` for multi-turn follow-ups |
-
-Example response:
+The trimmed question must have 2–4,000 characters. Optional `k` is an integer from 1 to 10. Optional history has at most six entries, each with role `user` or `assistant` and 1–8,000 characters of content. Unknown fields are rejected.
 
 ```json
 {
-  "answer": "API routes are registered in `backend/app/main.py` via `app.include_router()`...",
+  "answer": "The CORS middleware wraps the workspace guard [1].",
   "sources": [
-    {
-      "source": "backend/app/main.py",
-      "file_type": ".py",
-      "content": "..."
-    }
+    {"source": "backend/app/main.py", "file_type": ".py", "content": "app.add_middleware(...)"}
   ]
 }
 ```
 
-Common errors:
+Sources follow retrieval order. A citation like [1] refers to the first entry. The model may omit or misstate citations.
 
-| Status | Reason |
+## Errors
+
+The API returns a string `detail` and a server-generated `X-Request-ID`. Upstream proxies can also return their own errors. Supply the request ID when reporting a failure.
+
+| Status | Meaning |
 | --- | --- |
-| `400` | No documents indexed or invalid query payload |
-| `500` | LLM provider failure |
+| 400 | Unreadable or unsupported file, unsafe archive or missing index |
+| 401 / 403 | Missing or invalid token, or blocked development origin |
+| 409 | Stale revision or incompatible embedding settings |
+| 413 | Request, file, expansion, page or chunk limit exceeded |
+| 422 | Invalid fields or missing file |
+| 429 | Local capacity or provider quota reached |
+| 500 | Unexpected internal error |
+| 502 / 503 / 504 | Provider rejection or invalid response, unavailable storage or configuration, or timeout |

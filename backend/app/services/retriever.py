@@ -1,214 +1,255 @@
-import logging
-import math
-from pathlib import Path
-import pickle
+"""Transactional workspace storage and a revision-keyed, read-only search cache."""
+
+import sqlite3
+from contextlib import contextmanager
+from threading import Lock
+from uuid import uuid4
+
+import numpy as np
 from langchain_core.documents import Document
 
 from app.config import get_settings
+from app.services.accounts import OWNER, current_identity
 from app.services.embedding import get_embeddings
+from app.utils.errors import ServiceError
 
-logger = logging.getLogger("codemind.retriever")
+try:
+    import faiss
+except (ImportError, OSError):
+    faiss = None
 
-_store_cache = None
 
-
-def is_faiss_available() -> bool:
+def _normalize(vectors, count: int) -> np.ndarray:
     try:
-        import faiss  # noqa: F401
-        return True
-    except Exception:
-        return False
+        matrix = np.asarray(vectors, dtype="<f4")
+        if (
+            matrix.ndim != 2
+            or matrix.shape[0] != count
+            or not 1 <= matrix.shape[1] <= 8192
+        ):
+            raise ValueError
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        if not np.isfinite(norms).all() or (norms == 0).any():
+            raise ValueError
+        return np.ascontiguousarray(matrix / norms)
+    except (TypeError, ValueError, OverflowError):
+        raise ServiceError(
+            502, "Invalid embeddings returned. Check the embedding model."
+        ) from None
 
 
 class CosineVectorStore:
-    """
-    High-performance, zero-dependency vector store computing cosine similarity in pure Python.
-    Provides seamless fallback whenever faiss-cpu is not installed or unavailable.
-    """
-
-    def __init__(
-        self,
-        embeddings,
-        documents: list[Document] | None = None,
-        vectors: list[list[float]] | None = None,
-        norms: list[float] | None = None,
-    ):
+    def __init__(self, embeddings, documents, vectors):
         self.embeddings = embeddings
-        self.documents: list[Document] = list(documents or [])
-        self.vectors: list[list[float]] = list(vectors or [])
-        if norms is not None and len(norms) == len(self.vectors):
-            self.norms: list[float] = list(norms)
+        self.documents = documents
+        self.dimension = vectors.shape[1]
+        if faiss is not None:
+            self.index = faiss.IndexFlatIP(self.dimension)
+            self.index.add(vectors)
         else:
-            self.norms = [math.sqrt(sum(x * x for x in v)) for v in self.vectors]
+            self.index = None
+            self.vectors = vectors
 
     @classmethod
-    def from_documents(cls, documents: list[Document], embeddings) -> "CosineVectorStore":
-        texts = [doc.page_content for doc in documents]
-        vectors = embeddings.embed_documents(texts)
-        return cls(embeddings=embeddings, documents=documents, vectors=vectors)
-
-    def add_documents(self, documents: list[Document]) -> list[str]:
-        if not documents:
-            return []
-        texts = [doc.page_content for doc in documents]
-        new_vectors = self.embeddings.embed_documents(texts)
-        self.documents.extend(documents)
-        self.vectors.extend(new_vectors)
-        self.norms.extend(math.sqrt(sum(x * x for x in v)) for v in new_vectors)
-        return [str(i) for i in range(len(self.documents))]
+    def from_documents(cls, documents, embeddings):
+        vectors = embeddings.embed_documents([doc.page_content for doc in documents])
+        return cls(embeddings, documents, _normalize(vectors, len(documents)))
 
     def similarity_search(self, query: str, k: int = 5) -> list[Document]:
-        if not self.documents or not self.vectors:
-            return []
-
-        query_vec = self.embeddings.embed_query(query)
-        q_norm = math.sqrt(sum(x * x for x in query_vec))
-        if q_norm == 0:
-            q_norm = 1.0
-
-        scores = []
-        for idx, (doc_vec, doc_norm) in enumerate(zip(self.vectors, self.norms)):
-            if doc_norm == 0:
-                sim = 0.0
-            else:
-                dot = sum(a * b for a, b in zip(query_vec, doc_vec))
-                sim = dot / (q_norm * doc_norm)
-            scores.append((sim, idx))
-
-        scores.sort(key=lambda item: item[0], reverse=True)
-        top_indices = [idx for _, idx in scores[:k]]
-        return [self.documents[i] for i in top_indices]
-
-    def save_local(self, folder_path: str):
-        p = Path(folder_path)
-        p.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "documents": [
-                {"page_content": d.page_content, "metadata": d.metadata}
-                for d in self.documents
-            ],
-            "vectors": self.vectors,
-            "norms": self.norms,
-        }
-        with open(p / "native_store.pkl", "wb") as f:
-            pickle.dump(payload, f)
-
-    @classmethod
-    def load_local(cls, folder_path: str, embeddings) -> "CosineVectorStore":
-        p = Path(folder_path)
-        file_path = p / "native_store.pkl"
-        if not file_path.exists():
-            raise RuntimeError(f"Vector store file {file_path} not found.")
-        with open(file_path, "rb") as f:
-            data = pickle.load(f)
-        documents = [
-            Document(page_content=item["page_content"], metadata=item.get("metadata", {}))
-            for item in data.get("documents", [])
-        ]
-        vectors = data.get("vectors", [])
-        norms = data.get("norms")
-        return cls(embeddings=embeddings, documents=documents, vectors=vectors, norms=norms)
+        vector = _normalize([self.embeddings.embed_query(query)], 1)
+        if vector.shape[1] != self.dimension:
+            raise ServiceError(409, "Embedding dimensions changed. Replace the index.")
+        k = min(k, len(self.documents))
+        if self.index is not None:
+            indices = self.index.search(vector, k)[1][0]
+        else:
+            indices = np.argsort(-(self.vectors @ vector[0]))[:k]
+        return [self.documents[i] for i in indices]
 
 
-def get_vector_store_path() -> Path:
-    return get_settings().vector_store_path
+def _workspace_path(probe=False):
+    settings = get_settings()
+    identity = current_identity.get()
+    if probe or settings.access_mode == "shared" or identity is OWNER:
+        return settings.vector_store_path / "workspace.sqlite3"
+    if not identity or not identity.member_id:
+        raise ServiceError(401, "Sign in to access a workspace.")
+    return settings.vector_store_path / f"member-{identity.member_id}.sqlite3"
 
 
-def has_vector_store() -> bool:
-    global _store_cache
-    if _store_cache is not None:
-        return True
-    path = get_vector_store_path()
-    has_native = (path / "native_store.pkl").exists()
-    has_faiss = (path / "index.faiss").exists() and (path / "index.pkl").exists() and is_faiss_available()
-    return has_native or has_faiss
+@contextmanager
+def _database(probe=False):
+    path = _workspace_path(probe)
+    db = sqlite3.connect(path, timeout=5)
+    try:
+        db.execute("""CREATE TABLE IF NOT EXISTS workspace (
+            id INTEGER PRIMARY KEY CHECK(id = 1), revision TEXT, model TEXT, dimension INTEGER
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS chunks (
+            document TEXT, source TEXT, file_type TEXT, body TEXT, vector BLOB
+        )""")
+        with db:
+            yield db
+    finally:
+        db.close()
 
 
-def clear_vector_store() -> bool:
-    global _store_cache
-    _store_cache = None
-    path = get_vector_store_path()
-    removed = False
-    for filename in ("index.faiss", "index.pkl", "native_store.pkl"):
-        file_path = path / filename
-        if file_path.exists():
-            try:
-                file_path.unlink()
-                removed = True
-            except OSError:
-                pass
-    return removed
+def _state(db):
+    row = db.execute("SELECT revision, model, dimension FROM workspace").fetchone()
+    return row or (None, None, None)
 
 
-def create_or_update_vector_store(chunks, reset: bool = False):
-    global _store_cache
-    embeddings = get_embeddings()
-    path = get_vector_store_path()
-
-    if reset:
-        clear_vector_store()
-
-    # If an existing vector store is loaded and we're not resetting, append
-    if not reset and has_vector_store():
-        try:
-            store = load_vector_store()
-            store.add_documents(chunks)
-            store.save_local(str(path))
-            _store_cache = store
-            return store
-        except Exception as exc:
-            logger.warning("Could not append to existing vector store (%s), creating a fresh index.", exc)
-
-    # If FAISS is installed, use FAISS
-    if is_faiss_available():
-        try:
-            from langchain_community.vectorstores import FAISS
-            store = FAISS.from_documents(chunks, embeddings)
-            store.save_local(str(path))
-            _store_cache = store
-            return store
-        except Exception as exc:
-            logger.warning("FAISS failed to initialize (%s); falling back to built-in CosineVectorStore.", exc)
-
-    # Built-in zero-dependency vector store
-    store = CosineVectorStore.from_documents(chunks, embeddings)
-    store.save_local(str(path))
-    _store_cache = store
-    return store
+def workspace_summary(*, probe=False) -> dict:
+    with _database(probe) as db:
+        db.execute("BEGIN")
+        return _summary(db)
 
 
-def load_vector_store():
-    global _store_cache
-    if _store_cache is not None:
-        return _store_cache
+def _summary(db) -> dict:
+    settings = get_settings()
+    revision, model, _ = _state(db)
+    documents, chunks = db.execute(
+        "SELECT count(DISTINCT document), count(*) FROM chunks"
+    ).fetchone()
+    identity = current_identity.get()
+    access = {}
+    if settings.access_mode != "shared" and identity:
+        access = {"username": identity.username, "owner": identity is OWNER}
+        if identity.personal:
+            access.update(
+                personal=True,
+                workspace_name=identity.workspace_name,
+                can_manage=bool(identity.session_digest),
+            )
+    return {
+        **access,
+        "documents": documents,
+        "chunks": chunks,
+        "revision": revision,
+        "engine": "FAISS" if faiss is not None else "NumPy",
+        "compatible": model is None or model == settings.gemini_embedding_model,
+        "chat_model": settings.gemini_chat_model,
+        "max_upload_size_mb": settings.max_upload_size_mb,
+        "configured": identity.has_key
+        if identity and identity.personal
+        else bool(settings.google_genai_api_key),
+    }
 
-    path = get_vector_store_path()
 
-    # Check built-in native store first
-    if (path / "native_store.pkl").exists():
-        store = CosineVectorStore.load_local(str(path), get_embeddings())
-        _store_cache = store
+_cache_lock = Lock()
+_cache = None
+
+
+def _invalidate():
+    global _cache
+    with _cache_lock:
+        _cache = None
+
+
+def _check_revision(expected, actual):
+    if expected is not None and expected != (actual or "empty"):
+        raise ServiceError(409, "Workspace changed. Refresh the workspace and retry.")
+
+
+def clear_vector_store(expected=None) -> bool:
+    with _database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        _check_revision(expected, _state(db)[0])
+        removed = db.execute("DELETE FROM chunks").rowcount
+        db.execute("DELETE FROM workspace")
+    _invalidate()
+    return bool(removed)
+
+
+def create_or_update_vector_store(chunks, reset: bool = False, expected=None):
+    settings = get_settings()
+    summary = workspace_summary()
+    _check_revision(expected, summary["revision"])
+    if not reset and not summary["compatible"]:
+        raise ServiceError(409, "Embedding model changed. Replace the index.")
+    if len(chunks) + (0 if reset else summary["chunks"]) > settings.max_index_chunks:
+        raise ServiceError(
+            413, "Index capacity exceeded. Replace the index or upload fewer files."
+        )
+
+    # Finish remote work before acquiring a write transaction or changing existing data.
+    vectors = _normalize(
+        get_embeddings().embed_documents([d.page_content for d in chunks]), len(chunks)
+    )
+    dimension = vectors.shape[1]
+    upload_id = uuid4().hex
+    with _database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        revision, _, old_dimension = _state(db)
+        if revision != summary["revision"]:
+            raise ServiceError(
+                409, "Workspace changed during upload. Refresh and retry."
+            )
+        if reset:
+            db.execute("DELETE FROM chunks")
+        elif old_dimension and old_dimension != dimension:
+            raise ServiceError(409, "Embedding dimensions changed. Replace the index.")
+        db.executemany(
+            "INSERT INTO chunks VALUES (?, ?, ?, ?, ?)",
+            (
+                (
+                    upload_id + d.metadata["source"],
+                    d.metadata["source"],
+                    d.metadata["file_type"],
+                    d.page_content,
+                    vector.tobytes(),
+                )
+                for d, vector in zip(chunks, vectors, strict=True)
+            ),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO workspace VALUES (1, ?, ?, ?)",
+            (upload_id, settings.gemini_embedding_model, dimension),
+        )
+        # Return the revision we just wrote, even if another upload commits immediately after us.
+        updated = _summary(db)
+    _invalidate()
+    return updated
+
+
+def load_vector_store(expected=None):
+    global _cache
+    with _cache_lock, _database() as db:
+        db.execute("BEGIN")
+        revision, model, dimension = _state(db)
+        _check_revision(expected, revision)
+        if not revision:
+            raise ServiceError(
+                400, "No indexed documents found. Upload files before querying."
+            )
+        if model != get_settings().gemini_embedding_model:
+            raise ServiceError(409, "Embedding model changed. Replace the index.")
+        cache_key = (_workspace_path(), revision)
+        if _cache is not None and _cache[0] == cache_key:
+            return _cache[1]
+        documents, vectors = [], []
+        for source, file_type, body, vector in db.execute(
+            "SELECT source, file_type, body, vector FROM chunks"
+        ):
+            if len(vector) != dimension * 4:
+                raise ServiceError(
+                    503, "The stored index is damaged. Restore or replace it."
+                )
+            documents.append(
+                Document(
+                    page_content=body,
+                    metadata={"source": source, "file_type": file_type},
+                )
+            )
+            vectors.append(np.frombuffer(vector, dtype="<f4"))
+        store = CosineVectorStore(
+            get_embeddings(), documents, _normalize(vectors, len(documents))
+        )
+        _cache = cache_key, store
         return store
 
-    # Try FAISS if faiss index files exist and faiss is available
-    if (path / "index.faiss").exists() and (path / "index.pkl").exists():
-        if is_faiss_available():
-            try:
-                from langchain_community.vectorstores import FAISS
-                store = FAISS.load_local(
-                    str(path),
-                    get_embeddings(),
-                    allow_dangerous_deserialization=True,
-                )
-                _store_cache = store
-                return store
-            except Exception as exc:
-                logger.warning("Failed to load FAISS store: %s", exc)
 
-    raise RuntimeError("No indexed documents found. Upload files before querying.")
-
-
-def get_relevant_documents(question: str, k: int | None = None):
-    settings = get_settings()
-    store = load_vector_store()
-    return store.similarity_search(question, k=k or settings.retrieval_k)
+def get_relevant_documents(question: str, k: int | None = None, expected=None):
+    return load_vector_store(expected).similarity_search(
+        question, k=k or get_settings().retrieval_k
+    )

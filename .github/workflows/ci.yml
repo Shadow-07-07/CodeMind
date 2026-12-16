@@ -2,38 +2,80 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
   pull_request:
-    branches: ["main"]
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: backend
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install backend dependencies
-        working-directory: backend
-        run: pip install -r requirements.txt
-      - name: Import FastAPI app
-        working-directory: backend
-        run: python -c "from app.main import app; print(app.title)"
-      - name: Run backend tests
-        working-directory: backend
-        run: PYTHONPATH=. pytest
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pip check
+      - run: ruff check app tests && ruff format --check app tests
+      - run: python -m pytest -q
 
   frontend:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Install frontend dependencies
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  containers:
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start isolated stack with test credentials
+        run: |
+          echo WORKSPACE_TOKEN=$(openssl rand -hex 32) > backend/.env
+          echo GOOGLE_API_KEY=offline-test >> backend/.env
+          echo ACCESS_MODE=self_service >> backend/.env
+          echo KEY_ENCRYPTION_SECRET=$(openssl rand -hex 32) >> backend/.env
+          docker compose up --build --wait --wait-timeout 120
+      - name: Check proxy, readiness and authorization
+        run: |
+          source backend/.env
+          url=http://127.0.0.1:5173
+          curl -fsS "$url/" | grep -q CodeMind
+          curl -fsS "$url/ready" | grep -q '"ready":true'
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$url/workspace")" = 401
+          curl -fsS -H "Authorization: Bearer $WORKSPACE_TOKEN" "$url/workspace" | grep -q '"chunks":0'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Exercise browser signup and personal token rotation
         working-directory: frontend
-        run: npm install
-      - name: Build frontend
-        working-directory: frontend
-        run: npm run build
+        env:
+          CODEMIND_E2E_COMPOSE: "1"
+        run: |
+          npm ci
+          npm run test:workspace
+      - if: always()
+        run: docker compose down -v

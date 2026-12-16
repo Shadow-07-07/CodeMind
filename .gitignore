@@ -12,3 +12,8 @@ dist/
 build/
 backend/storage/
 frontend/.env.local
+.pytest_cache/
+.ruff_cache/
+*.env.*.local
+coverage/
+.coverage

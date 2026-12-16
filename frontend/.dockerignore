@@ -1,0 +1,7 @@
+node_modules
+dist
+.env*
+.npm-cache
+public/screenshots
+tests
+e2e

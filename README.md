@@ -1,241 +1,97 @@
-# CodeMind 🧠⚡
+# CodeMind
 
-![Python](https://img.shields.io/badge/Python-3.11+-blue) ![FastAPI](https://img.shields.io/badge/FastAPI-API-blue) ![React](https://img.shields.io/badge/React-Vite-blue) ![LangChain](https://img.shields.io/badge/LangChain-RAG-blue) ![FAISS](https://img.shields.io/badge/FAISS-Vector_DB-blue)
-![Project](https://img.shields.io/badge/Project-RAG_AI-purple) ![Status](https://img.shields.io/badge/Status-Active-green) ![License](https://img.shields.io/badge/License-MIT-green)
+CodeMind answers questions about a collection of code and technical documents. Upload a repository ZIP or an individual file, ask a question, then expand a numbered source to check the exact text that Gemini received.
 
-CodeMind is a modern, full-stack Retrieval-Augmented Generation (RAG) developer assistant designed to read, analyze, explain, and debug codebases with senior-engineer precision. Upload a repository or technical document, then ask practical engineering questions such as:
+The React interface talks to FastAPI. The API splits documents with LangChain, embeds text with Gemini, stores chunks and vectors in SQLite, and searches normalized vectors with FAISS or NumPy.
 
-- "Explain this project"
-- "Find bugs"
-- "What does this function do?"
-- "Where are the API routes defined?"
+**Self-service workspaces** — With `ACCESS_MODE=self_service`, anyone can create a private workspace with a username and password or Google sign-in when configured. Each new account gets a personal workspace token and supplies its own Gemini key. **Workspace settings** manages the name, key and token. [Set up self-service access](docs/deployment.md#self-service-access).
 
-The app reads your files, chunks the content, embeds the chunks into FAISS, retrieves the most relevant context for each question, and sends that grounded context to an LLM for a structured developer-focused answer.
- 
-## Tech Stack
+**Invite-only workspaces** — Set `ACCESS_MODE=invites` to give each invited member a private index. The owner manages invitations and keeps the original workspace. Members share the server’s Gemini quota. The legacy `shared` mode gives all token holders full access to one index.
 
-| Layer | Technology |
-| --- | --- |
-| Backend | Python, FastAPI, Uvicorn |
-| RAG | LangChain, RecursiveCharacterTextSplitter |
-| Vector Store | FAISS |
-| LLM + Embeddings | Gemini API via `langchain-google-genai` |
-| Frontend | React, Vite, TailwindCSS |
-| HTTP Client | Axios |
-| DevOps | Dockerfile, GitHub Actions CI |
+**Data handling** — Remove secrets and private material you cannot share with Google before upload. Gemini receives document text for embedding, then questions, retrieved excerpts and recent chat history for generation. Stored chunks contain readable source code. Review generated suggestions against the cited files.
 
-> Note: The original architecture is provider-agnostic through LangChain. This repository is currently configured for Gemini because it works without an OpenAI API key. You can swap the embedding/chat services to OpenAI if preferred.
+## First run
 
-## Architecture
+Use Python 3.12 and Node.js 22, or Docker Compose. Make a copy of [backend/.env.example](backend/.env.example) named `backend/.env` if it does not already exist. Keep `ACCESS_MODE=self_service`. Generate two distinct secrets and assign the first to `WORKSPACE_TOKEN` and the second to `KEY_ENCRYPTION_SECRET`. Set `GOOGLE_API_KEY` only if the owner or invited members need hosted Gemini access.
 
-```text
-User -> Upload -> Chunk -> Embed -> FAISS -> Query -> Retrieve -> LLM -> Answer
+```sh
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+python -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-```text
-React + Tailwind UI
-        |
-        | Axios
-        v
-FastAPI API
-        |
-        | Load zip/source/doc files
-        v
-RecursiveCharacterTextSplitter
-        |
-        | Gemini embeddings
-        v
-FAISS vector index
-        |
-        | similarity_search(top-k)
-        v
-Prompt + Gemini chat model
-        |
-        v
-Answer + retrieved source context
+Keep both values out of Git. Members use their own username and password. A page reload locks a protected workspace again.
+
+### Docker Compose
+
+```sh
+docker compose up --build --wait
 ```
 
-## Features
+Open [CodeMind](http://127.0.0.1:5173), choose **Create workspace**, and save the token shown once. Add your [Gemini key](https://aistudio.google.com/apikey), then upload a project. Sign back in with your account to regenerate a lost token. The deployment owner can choose **Use a workspace or owner token** and **Manage access** for [invitations](docs/deployment.md#invite-only-access). Check [readiness](http://127.0.0.1:5173/ready). Compose requires the token, publishes the frontend on loopback and keeps the backend on its internal network. See the [deployment guide](docs/deployment.md) before hosting it.
 
-- **Modern IDE-Grade Assistant UI**: Sleek dual-pane workspace with drag & drop ingestion, real-time index telemetry, curated prompt playbooks, and terminal-style code blocks with 1-click copying.
-- **Multi-Format Codebase Ingestion**: Upload `.zip`, `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.txt`, `.md`, `.json`, `.yaml`, `.yml`, `.css`, `.pdf`, and `.html` files.
-- **In-Memory Zip Processing**: Fast in-memory buffer decompression preventing OS file-locks on Windows/OneDrive with Zip-bomb size safety limits.
-- **Technical Document & PDF Parsing**: Native PDF document extraction via `pypdf` for indexing technical specifications and RFCs.
-- **Syntax-Aware Code Chunking**: AST-aware splitting using LangChain's `RecursiveCharacterTextSplitter` with language-specific separators (`class`, `def`, `export`, `function`).
-- **Local FAISS Vector Indexing**: High-performance cosine similarity search with in-memory caching and on-demand index flushing.
-- **Multi-Turn Conversational Memory**: Context-aware dialogue history enabling natural follow-up questions ("explain that function", "write a unit test for it").
-- **Senior Developer Intelligence**: Grounded prompt engineering powered by Gemini for architectural explanations, root-cause bug diagnoses, and actionable remediation snippets.
-- **Grounded Citation Inspector**: Inspect exact retrieved file chunks and similarity matches used to synthesize each response.
-- **Defensive Error Sanitization**: Complete masking of API keys and automated translation for rate-limiting (429) and high-demand (503) states.
-- **Production DevOps**: Containerized backend via Docker and automated CI pipeline using GitHub Actions.
+### Local development
 
-## Project Structure
+Start the API in one terminal.
 
-```text
-codemind/
-├── backend/
-│   ├── app/
-│   │   ├── routes/
-│   │   ├── services/
-│   │   ├── utils/
-│   │   ├── config.py
-│   │   └── main.py
-│   ├── Dockerfile
-│   ├── requirements.txt
-│   └── .env.example
-├── frontend/
-│   ├── public/screenshots/
-│   ├── src/
-│   │   ├── components/
-│   │   ├── api.js
-│   │   └── App.jsx
-│   └── package.json
-├── .github/workflows/ci.yml
-├── .gitignore
-├── LICENSE
-└── README.md
-```
-
-## Setup
-
-### 1. Clone
-
-```bash
-git clone https://github.com/pun33th45/RAG-Based-Developer-Assistant.git
-cd RAG-Based-Developer-Assistant
-```
-
-### 2. Backend
-
-```bash
+```sh
 cd backend
 python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
+# Windows PowerShell
+.\.venv\Scripts\Activate.ps1
+# macOS or Linux users can instead run source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+python -m uvicorn app.main:app --reload --host 127.0.0.1
 ```
 
-Create `backend/.env`:
+Start the UI in another terminal.
 
-```env
-GOOGLE_API_KEY=your_gemini_api_key_here
-```
-
-Run the API:
-
-```bash
-uvicorn app.main:app --reload
-```
-
-Backend:
-
-```text
-http://localhost:8000
-```
-
-Health check:
-
-```text
-http://localhost:8000/health
-```
-
-Swagger docs:
-
-```text
-http://localhost:8000/docs
-```
-
-### 3. Frontend
-
-```bash
+```sh
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-Frontend:
+Open [the local UI](http://127.0.0.1:5173). Vite proxies API calls to port 8000. Development mode with `ACCESS_MODE=shared` permits an empty workspace token for local use only. Keep unauthenticated development servers on loopback. For a single process, build with `npm run build` and restart FastAPI to serve the UI on port 8000.
 
-```text
-http://localhost:5173
+## Working with an index
+
+- Upload one ZIP, PDF, text, Markdown, Python, JavaScript, JSX, TypeScript, TSX, HTML, CSS, YAML or JSON file. ZIPs skip common dependency, build and version-control directories.
+- Appending keeps previous documents, including earlier copies with the same name. To update a whole project, select **Replace index on upload** and submit its new ZIP.
+- Select a question template, edit it and press Enter. Shift+Enter inserts a newline. Follow-up questions include up to three successful exchanges.
+- **Clear chat** clears browser conversation state. **Clear my index** removes only your active collection. In shared mode **Clear shared index** affects everyone. Refresh to pick up changes made in other tabs.
+
+### Upgrading from the pickle-based index
+
+The new version leaves old FAISS and pickle files untouched and never deserializes them. **Re-upload original source files to build the new index.** Keep backups until the new index is verified. Legacy data and backups are outside the new reset operation. See [migration and recovery](docs/deployment.md#upgrading-and-recovery).
+
+## Verification
+
+Run these checks from the corresponding directories.
+
+```sh
+# backend
+python -m ruff check app tests
+python -m ruff format --check app tests
+python -m pytest -q
+
+# frontend
+npm run lint
+npm test
+npm run build
 ```
 
-## API Endpoints
+Backend tests use isolated temporary workspaces and mock Gemini. Frontend tests cover request handling, history trimming and component rendering. CI starts a disposable self-service stack and runs `npm run test:workspace` with Chrome. The browser test creates an account and uses a dummy key. By default it expects an isolated test instance on port 5184. CI sets `CODEMIND_E2E_COMPOSE=1` to use its own temporary Compose stack on 5173.
 
-### `POST /upload`
+### Live Docker test
 
-Uploads and indexes a supported source/document file or zip archive.
+With the backend development dependencies installed, run the following from the project root against a running, empty local Compose workspace. This test uses real Gemini quota for synthetic code, text and PDF content.
 
-```json
-{
-  "message": "Upload indexed successfully.",
-  "filename": "repo.zip",
-  "documents": 12,
-  "chunks": 48
-}
+```sh
+python backend/tests/live_stack.py --restart
 ```
 
-### `POST /query`
+The test checks the frontend assets, proxy, authorization, validation, indexing, retrieval, citations, follow-up answers and replacement. It refuses a nonempty index and uses revision checks when removing test documents. Omit `--restart` to skip the backend restart and persistence check. Keep the workspace idle during this test.
 
-Asks a question against the indexed project context.
-
-```json
-{
-  "question": "Find potential bugs",
-  "k": 5
-}
-```
-
-Response:
-
-```json
-{
-  "answer": "The project has a possible authentication issue...",
-  "sources": [
-    {
-      "source": "app/auth.py",
-      "file_type": ".py",
-      "content": "..."
-    }
-  ]
-}
-```
-
-## Deployment
-
-### Option 1: Docker Compose (Full Stack)
-
-Run both frontend and backend in isolated containers with a single command:
-
-```bash
-docker compose up --build -d
-```
-
-- Frontend: `http://localhost:5173`
-- Backend API: `http://localhost:8000`
-
-### Option 2: Cloud Deployment (Render + Vercel)
-
-- **Backend**: Deploy `backend/` to [Render](https://render.com) or [Railway](https://railway.app) with start command `uvicorn app.main:app --host 0.0.0.0 --port $PORT` and env `GOOGLE_API_KEY`.
-- **Frontend**: Deploy `frontend/` to [Vercel](https://vercel.com) or [Netlify](https://netlify.com) with build command `npm run build` and env `VITE_API_URL=https://your-backend.onrender.com`.
-
-For comprehensive instructions, see the complete [Deployment Guide](docs/deployment.md).
-
-## Sample Prompts
-
-- "Explain this project"
-- "Explain the architecture"
-- "Find bugs"
-- "What does this function do?"
-- "How can this codebase be improved?"
-
-## Future Improvements
-
-- Multi-project indexes and index reset controls.
-- Streaming responses.
-- Authentication and per-user workspaces.
-- Pinecone or hosted vector database option.
-- GitHub repository ingestion by URL.
-- Syntax-highlighted retrieved context.
-
-## Author
+[API reference](docs/api.md) · [Architecture](docs/architecture.md) · [Deployment](docs/deployment.md) · [MIT license](LICENSE)
 
 Built by [Puneeth Raj](https://github.com/pun33th45).
